@@ -419,10 +419,29 @@ def run_hidden(args, timeout=60, cwd=None, input_text=None):
     return proc.returncode, text(proc.stdout), text(proc.stderr)
 
 
+def _let_windows_come_forward():
+    """Allow the program opened next to put its window in front of the manager's.
+
+    The click that asks for it lands in the manager's window, which belongs to the browser, so to Windows this
+    process is in the background and whatever it opens stays behind. Only the process that had the last input may
+    pass on the right to the front: a press of VK_NONAME, a key that does nothing, makes that this one.
+    """
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.keybd_event(0xFC, 0, 0, 0)
+        user32.keybd_event(0xFC, 0, 2, 0)               # KEYEVENTF_KEYUP
+        time.sleep(0.03)                                # until the press has been handled
+        user32.AllowSetForegroundWindow(0xFFFFFFFF)     # ASFW_ANY, until the user's next click or key
+    except Exception:
+        pass                                            # it still opens, only behind
+
+
 def open_in_shell(target):
     """Open a folder, file or URL with whatever the system uses for it."""
     try:
         if IS_WINDOWS:
+            _let_windows_come_forward()
             os.startfile(target)  # noqa: only exists on Windows
         elif sys.platform == "darwin":
             subprocess.Popen(["open", target])
