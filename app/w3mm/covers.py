@@ -36,10 +36,11 @@ HEADERS = {
 }
 MOD_FIELDS = ("modId name summary version author uploader { name } pictureUrl thumbnailUrl thumbnailLargeUrl "
               "updatedAt adultContent status endorsements modCategory { name }")
-Q_IDS = "query($ids:[CompositeDomainWithIdInput!]!){ legacyModsByDomain(ids:$ids){ nodes { %s } } }" % MOD_FIELDS
+# without a count Nexus answers for the first 20 only
+Q_IDS = "query($ids:[CompositeDomainWithIdInput!]!){ legacyModsByDomain(ids:$ids, count:50){ nodes { %s } } }" % MOD_FIELDS
 Q_SEARCH = ("query($f:ModsFilter){ mods(filter:$f, count:30, sort:[{relevance:{direction:DESC}}]){ nodes { %s } } }"
             % MOD_FIELDS)
-Q_HASH = ("query($m:[String!]!){ fileHashes(md5s:$m){ md5 modFile { version game { domainName } mod { %s } } } }"
+Q_HASH = ("query($m:[String!]!){ fileHashes(md5s:$m){ md5 modFile { fileId version game { domainName } mod { %s } } } }"
           % MOD_FIELDS)
 STOP = {"mod", "mods", "the", "a", "an", "of", "for", "and", "to", "in", "tw3", "w3", "witcher", "next", "gen", "nextgen",
         "ng", "nge", "remastered", "remaster", "edition", "classic", "version", "compatible", "update", "updated", "5", "0", "x"}
@@ -58,6 +59,11 @@ GENERIC_NAMES = {"metadata.store", "blob0.bundle", "texture.cache", "collision.c
 GENERIC_KINDS = (".w3strings", ".bundle", ".cache", ".store")
 IMAGE_TYPES = {b"\x89PNG": ".png", b"\xff\xd8\xff": ".jpg", b"GIF8": ".gif", b"RIFF": ".webp"}
 STALE_AFTER = 14 * 86400
+CHECK_BATCH = 40                      # mod pages asked about in one request when looking for updates
+SAME_UPLOADS = 20                     # uploads remembered when several hold the same files
+NARROW_UPLOADS = 6                    # of those, the newest ones compared file by file
+# what a link knows about the installed files, kept when the page's details are fetched again
+OWN_FIELDS = ("file_version", "file_id", "md5", "upload", "uploads", "sample_key", "named")
 
 
 class Offline(Exception):
@@ -215,6 +221,14 @@ def node_to_meta(node, match, score=1.0):
     }
 
 
+def refreshed(meta, node):
+    """A stored link with the page's details as they are now."""
+    fresh = node_to_meta(node, meta.get("match", "user"), meta.get("score", 1.0))
+    fresh.update({field: meta[field] for field in OWN_FIELDS if field in meta})
+    fresh["rule"] = meta.get("rule", 0)
+    return fresh
+
+
 def trusted(meta):
     """A stored link that may be shown: the user's choice, or one made under the current rule.
 
@@ -230,7 +244,8 @@ def trusted(meta):
 
 def sample_key(folders):
     """A short fingerprint of the files a lookup was based on; when the files change, the link is checked again."""
-    text = json.dumps([[f.get("name", "").casefold(), f.get("sample") or []] for f in folders or []], sort_keys=True)
+    text = json.dumps([[f.get("name", "").casefold(), f.get("sample") or [], f.get("files"), f.get("size")]
+                       for f in folders or []], sort_keys=True)
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
 
@@ -294,6 +309,7 @@ def tally(folders, entries):
             if named:
                 up["named"].add(key)
     pages = {}
+    alike = {}              # (page, how well an upload fits) -> the uploads that fit that well
     for (mod_id, file_id), up in uploads.items():
         hits = len(up["hits"])
         fraction = hits / total if total else 0.0
@@ -306,9 +322,12 @@ def tally(folders, entries):
         best = pages.get(mod_id)
         candidate = {"id": mod_id, "file": file_id, "fraction": round(fraction, 3), "hits": hits, "named": bool(named),
                      "depth": depth}
+        alike.setdefault((mod_id, candidate["fraction"], candidate["named"], depth), []).append(file_id)
         if best is None or (candidate["fraction"], candidate["named"], -candidate["depth"], -file_id) > (
                 best["fraction"], best["named"], -best["depth"], -best["file"]):
             pages[mod_id] = candidate
+    for mod_id, best in pages.items():
+        best["alike"] = sorted(alike[(mod_id, best["fraction"], best["named"], best["depth"])], reverse=True)[:SAME_UPLOADS]
     return pages
 
 
@@ -322,9 +341,14 @@ def page_order(found, node, edition, query):
 class Covers:
     """Background worker that fills in mod pages and pictures, and tells the app when something changed."""
 
-    def __init__(self, library, on_change):
+    def __init__(self, library, on_change, on_checked=None):
         self.library = library
         self.on_change = on_change
+        self.on_checked = on_checked or (lambda manual, error: None)
+        self.files_path = library.cache_path("nexus_files.json")
+        known = util.read_json(self.files_path, {})
+        self.files = known if isinstance(known, dict) else {}      # page number (as text) -> its files
+        self.check = None                   # the update check that is waiting or running
         self.queue = []
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -347,7 +371,17 @@ class Covers:
 
     def status(self):
         return {"online": bool(self.library.settings.get("online")), "busy": self.busy,
-                "offline": time.time() < self.offline_until, "error": self.last_error, "pending": len(self.queue)}
+                "offline": time.time() < self.offline_until, "error": self.last_error, "pending": len(self.queue),
+                "checking": self.check is not None, "checked": self.library.extra.get("updates_checked", 0)}
+
+    def request_check(self, item_ids, manual=False, full=True):
+        """Ask Nexus for the files on these mods' pages. full: this is every mod, so the next daily check can wait."""
+        with self.lock:
+            if manual:
+                self.offline_until = 0.0
+            waiting = self.check or {"manual": False, "full": False}
+            self.check = {"items": list(item_ids), "manual": manual or waiting["manual"], "full": full or waiting["full"]}
+        self.wake.set()
 
     def cover_path(self, name):
         return os.path.join(self.library.covers_dir, name)
@@ -422,6 +456,9 @@ class Covers:
                     changed = False
                     last_notice = time.time()
                 time.sleep(0.2)
+            if self.check is not None:
+                self._check_updates()
+                changed = True
             self.busy = False
             if changed:
                 self._notify()
@@ -434,6 +471,61 @@ class Covers:
             self.on_change()
         except Exception:
             pass
+
+    def _check_updates(self):
+        """Fetch the page details and file lists of linked mods, whatever their age, many pages per request."""
+        with self.lock:
+            check = self.check
+        error = ""
+        ids = []
+        for item_id in check["items"]:
+            record = self.library.peek(item_id)
+            meta = trusted(record.get("nexus")) if not record.get("nexus_dismissed") else None
+            if meta and meta["id"] not in ids:
+                ids.append(meta["id"])
+        try:
+            if not self.library.settings.get("online"):
+                raise Offline("looking mods up on Nexus Mods is switched off")
+            if time.time() < self.offline_until:
+                raise Offline(self.last_error or "no connection")
+            nodes, files = {}, {}
+            for start in range(0, len(ids), CHECK_BATCH):
+                batch = ids[start:start + CHECK_BATCH]
+                nodes.update(self.fetch_ids(batch))
+                files.update(self.fetch_files(batch))
+            self._refresh_links(check["items"], nodes)
+            self.files = files if check["full"] else dict(self.files, **files)
+            util.write_json(self.files_path, self.files)
+            if check["full"]:
+                self.library.extra["updates_checked"] = time.time()
+                self.library.touch()
+        except Offline as exc:
+            error = self.last_error = str(exc)
+            self.offline_until = time.time() + 300
+        except Exception as exc:                        # a bad answer must never stop the worker
+            error = self.last_error = "%s: %s" % (type(exc).__name__, exc)
+            self.offline_until = time.time() + 300
+        with self.lock:
+            if self.check is check:                     # not replaced by a newer request meanwhile
+                self.check = None
+            else:
+                self.wake.set()
+        self.on_checked(check["manual"], error)
+
+    def _refresh_links(self, item_ids, nodes):
+        with self.library.lock:
+            for item_id in item_ids:
+                meta = self.library.peek(item_id).get("nexus")
+                if meta and meta["id"] in nodes:
+                    self.library.update_item(item_id, nexus=refreshed(meta, nodes[meta["id"]]))
+
+    def fetch_files(self, ids):
+        """{page number as text: [{'id', 'name', 'version', 'category', 'date'}]}, in one request."""
+        data = gql("{ %s }" % " ".join('m%d: modFiles(modId:"%d", gameId:"%d"){ fileId name version category date }'
+                                       % (int(i), int(i), GAME_ID) for i in ids), {}, timeout=30)
+        return {str(int(i)): [{"id": int(f["fileId"]), "name": f.get("name") or "", "version": f.get("version") or "",
+                               "category": f.get("category") or "", "date": int(f.get("date") or 0)}
+                              for f in data.get("m%d" % int(i)) or []] for i in ids}
 
     def _process(self, job):
         item_id = job["item"]
@@ -454,7 +546,8 @@ class Covers:
                 return True
             return False
         if meta and (meta.get("match") == "user" or (
-                trusted(meta) and meta.get("sample_key", key) == key and not job.get("force"))):
+                trusted(meta) and meta.get("sample_key", key) == key and not job.get("force")
+                and meta.get("md5", "") == job.get("md5", ""))):        # not installed from another download since
             return self._keep(item_id, record, meta)
         if not meta and not job.get("force") and time.time() - record.get("nexus_checked", 0) < 7 * 86400:
             return False                                # looked recently and found nothing
@@ -466,6 +559,7 @@ class Covers:
             self.library.update_item(item_id, nexus_checked=time.time())
             return False
         found["sample_key"] = key
+        found["md5"] = job.get("md5", "")
         if meta and meta.get("id") == found["id"] and record.get("cover"):
             self.library.update_item(item_id, nexus=found)
         else:                                           # another page: never leave the old page's picture behind
@@ -479,11 +573,7 @@ class Covers:
         if time.time() - meta.get("fetched", 0) >= STALE_AFTER:
             node = self.fetch_ids([meta["id"]]).get(meta["id"])
             if node:
-                fresh = node_to_meta(node, meta.get("match", "user"), meta.get("score", 1.0))
-                for field in ("file_version", "upload", "sample_key", "named"):
-                    if field in meta:
-                        fresh[field] = meta[field]
-                meta = fresh
+                meta = refreshed(meta, node)
             else:
                 meta = dict(meta, fetched=time.time())
             self.library.update_item(item_id, nexus=meta)
@@ -503,6 +593,7 @@ class Covers:
                         and mod.get("status") in (None, "", "published"):
                     found = node_to_meta(mod, "file")
                     found["file_version"] = mod_file.get("version") or ""
+                    found["file_id"] = int(mod_file.get("fileId") or 0)
                     return found
         found, complete = self.holders(job)
         if not complete:
@@ -575,7 +666,36 @@ class Covers:
         meta = node_to_meta(node, "files", best["fraction"])
         meta["upload"] = best["file"]
         meta["named"] = best["named"]
+        if best["fraction"] >= 0.999:               # every file looked for is there: one of these is installed
+            meta["uploads"] = self._narrow(best, job)
         return meta
+
+    def _narrow(self, best, job):
+        """Of the uploads that hold the few files looked for, those whose whole file list is closest to the
+        installed one: two versions of a mod often differ in a single small file."""
+        uploads = best["alike"]
+        folders = [f for f in job.get("folders") or [] if f.get("path")]
+        if len(uploads) < 2 or not best["named"] or not folders:
+            return uploads
+        here = {(f["name"].casefold(), re.sub(r"\.disabled$", "", rel.casefold()), os.path.getsize(path))
+                for f in folders for rel, path in util.walk_files(f["path"])}
+        names = {f["name"].casefold() for f in folders}
+        differences = {}
+        for file_id in uploads[:NARROW_UPLOADS]:
+            entries, whole = self.contents({"op": "AND", "filter": [
+                {"gameId": [{"value": GAME_ID, "op": "EQUALS"}]}, {"modId": [{"value": best["id"], "op": "EQUALS"}]},
+                {"fileId": [{"value": file_id, "op": "EQUALS"}]}]})
+            if not whole:
+                return uploads                      # too many files to list: leave it open
+            there = set()
+            for entry in entries:
+                parts = [p.casefold() for p in str(entry.get("filePath") or "").replace("\\", "/").split("/") if p]
+                at = next((i for i, p in enumerate(parts[:-1]) if p in names), None)
+                if at is not None:
+                    there.add((parts[at], "/".join(parts[at + 1:]), int(entry.get("fileSize") or 0)))
+            differences[file_id] = len(here ^ there)
+        closest = min(differences.values())
+        return [file_id for file_id in differences if differences[file_id] == closest]
 
     def mark_holders(self, job, metas):
         """For the 'find the page' dialog: note on each result how much of this mod's files its uploads hold,

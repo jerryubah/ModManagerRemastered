@@ -37,6 +37,17 @@ https://www.virustotal.com/gui/file/3629b64530c4831d334d4188dda93859dbab04ffc832
 
 Windows 10 or 11, 64-bit. Nothing else to install.
 
+## Mod updates
+
+Once a day, and whenever you press **Check for updates**, the manager asks Nexus Mods for newer
+files on your mods' pages. A mod with one is marked **Update** and shows both versions side by side
+(`5.01 → 5.02`); the **Updates** filter lists only those. It looks for a newer upload of the same file
+you installed, so pages with several editions don't confuse it, and **Skip this version** silences one
+you don't want.
+
+Nothing is downloaded or installed by itself: get the new file from the mod's page and install it as
+usual. Mods from the game's own Mods menu are not checked. Settings has a switch for the daily check.
+
 ## What is in this repository
 
 This repository holds the program exactly as it is in the release zip: `app\` (Python, HTML, CSS
@@ -59,8 +70,9 @@ It changes only the game's Mods and dlc folders, the settings files in
 the registry and adds nothing that runs when Windows starts.
 
 To show mod names and pictures it looks mods up on Nexus Mods (folder names, file names and
-sizes, download checksums; no account, no API key, no telemetry). Settings > "Look mods up on
-Nexus Mods" turns that off. The full list is in `README.txt`.
+sizes, download checksums, and mod page numbers when it checks for updates; no account, no API key,
+no telemetry). Settings > "Look mods up on Nexus Mods" turns that off. The full list is in
+`README.txt`.
 
 ## Licence and credits
 

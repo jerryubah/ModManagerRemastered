@@ -176,6 +176,25 @@ WHEN THE GAME CRASHES
   the zip.
 
 
+NEWER VERSIONS OF YOUR MODS
+
+  Once a day, and whenever you press "Check for updates" on the Mods page,
+  the manager asks Nexus Mods which files are on the pages of your mods. A
+  mod with a newer file is marked UPDATE, and the Updates filter shows only
+  those. Your version and the new one are shown side by side (5.01 -> 5.02).
+  Click the mod to open the download. Installing the new download replaces
+  the old one (which goes to the trash).
+
+  The manager looks for the file you installed in the page's list and then
+  for a newer upload of that same file, so a page with several editions
+  does not confuse it. When the file cannot be told, the version numbers
+  are compared, and those are typed in by hand: "Skip this version" silences
+  a wrong or unwanted one. A mod without a linked page, or one whose version
+  is not known, cannot be compared. Mods from the game's own Mods menu are
+  updated by the game.
+  Settings has a switch for the daily check.
+
+
 PICTURES AND MOD PAGES
 
   Each mod is looked up on Nexus Mods for its name, description and picture.
@@ -189,7 +208,8 @@ PICTURES AND MOD PAGES
 
   What is sent: the name of each of the mod's folders with the names and
   sizes of up to five files in it, the mod's name, the number in the
-  download's file name, and the download's checksum. No account is needed.
+  download's file name, and the download's checksum. An update check sends
+  the page numbers of your mods. No account is needed.
   Settings has a switch to turn look-ups off. This is the only thing the
   manager uses the internet for.
 

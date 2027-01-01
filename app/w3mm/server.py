@@ -391,6 +391,12 @@ class Server:
             return app.solve_all(errors_only=bool(body.get("errors")))
         if path == "/api/merger":
             return app.open_merger()
+        if path == "/api/updates/check":
+            app.check_updates()
+            return {"ok": True}
+        if path == "/api/item/skip_update":
+            app.skip_update(str(body.get("item") or ""), str(body.get("mark") or ""))
+            return {"ok": True}
         if path == "/api/update/dismiss":
             app.dismiss_update()
             return {"ok": True}
