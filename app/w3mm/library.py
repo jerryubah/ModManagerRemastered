@@ -18,6 +18,7 @@ DEFAULT_SETTINGS = {
     "view": "grid",             # grid | list
     "sort": "name",
     "online": True,             # look mod pages up on Nexus Mods / mod.io
+    "update_check": True,       # look for newer versions of the mods once a day
     "show_adult_images": False,
     "auto_scan": True,
     "launch_command": "",

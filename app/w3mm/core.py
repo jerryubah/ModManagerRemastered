@@ -8,11 +8,12 @@ import time
 import traceback
 
 from . import (APP_NAME, VERSION, analysis, compat, covers, crash, game as game_mod, hunt, installer, scanner, scripts,
-               util)
+               updates, util)
 from .installer import OpError
 from .library import DEFAULT_SETTINGS
 
 POLL_SECONDS = 3.0
+CHECK_EVERY = 86400             # seconds between automatic looks for newer versions of the mods
 GOOD_RUN_SECONDS = 300          # a run this long that ends without a crash counts as "the game worked"
 
 
@@ -32,7 +33,7 @@ class App:
         self.candidates = []
         self.last_scan_ms = 0
         self.busy_text = ""
-        self.covers = covers.Covers(library, self._covers_changed)
+        self.covers = covers.Covers(library, self._covers_changed, self._updates_checked)
         self._stop = threading.Event()
         self._running = False
         self._writable = True
@@ -154,6 +155,10 @@ class App:
                 self._track_game()
             except Exception:
                 self.log("watching the game failed:\n" + traceback.format_exc())
+            try:
+                self._daily_check()
+            except Exception:
+                self.log("looking for updates failed:\n" + traceback.format_exc())
             if not self.library.settings.get("auto_scan", True):
                 continue
             if not self.lock.acquire(blocking=False):
@@ -194,6 +199,74 @@ class App:
         self.revision += 1
         self.emit({"type": "meta"})
 
+    # ------------------------------------------------------------------- updates of mods
+
+    def check_updates(self):
+        """Ask Nexus Mods now for the files on every linked page, whatever was remembered from before."""
+        self._need_game()
+        if not self.library.settings.get("online"):
+            raise OpError("Looking mods up on Nexus Mods is switched off in Settings, so updates cannot be checked.")
+        self.covers.request_check([i.id for i in self.scan.items], manual=True)
+
+    def _daily_check(self):
+        """The same once a day, and in between only for pages whose files are not known yet (a new mod)."""
+        settings, status = self.library.settings, self.covers.status()
+        if self.scan is None or not settings.get("online") or not settings.get("update_check") \
+                or status["busy"] or status["pending"] or status["checking"] or status["offline"]:
+            return
+        items = [i.id for i in self.scan.items]
+        if time.time() - status["checked"] >= CHECK_EVERY:
+            self.covers.request_check(items)
+            return
+        fresh = []
+        for item_id in items:
+            record = self.library.peek(item_id)
+            nexus = covers.trusted(record.get("nexus")) if not record.get("nexus_dismissed") else None
+            if nexus and str(nexus["id"]) not in self.covers.files:
+                fresh.append(item_id)
+        if fresh:
+            self.covers.request_check(fresh, full=False)
+
+    def _updates_checked(self, manual, error):
+        if error:
+            self.log("looking for updates failed: " + error)
+        self.revision += 1
+        self.emit({"type": "updates", "manual": manual, "error": error})
+
+    def _update_json(self, item, nexus, package, version):
+        """What is known about a newer version of one mod: {'state': 'update' | 'skipped' | 'current' | 'unknown', ...}."""
+        if item.kind != "local" or not nexus or any(f.merged for f in item.mods):
+            return {"state": "unknown"}
+        files = self.covers.files.get(str(nexus["id"]))
+        if files is None or nexus.get("status") not in (None, "", "published"):
+            return {"state": "unknown"}
+        uploads = []
+        if self._link_fits(nexus, package):
+            uploads = [nexus["file_id"]] if nexus.get("file_id") else nexus.get("uploads") or []
+        labels = [installer.parse_nexus_filename((package or {}).get("source") or "")[0], (package or {}).get("name"), item.folder_name]
+        state, newer, installed = updates.find(files, uploads, version, labels, nexus.get("version", ""),
+                                    lambda name: covers.edition_bonus(name, self.game.edition))
+        if newer is None:
+            return {"state": state, "installed": installed}
+        mark = "%s:%s" % (newer["id"], newer["version"])
+        url = covers.PAGE % nexus["id"] + "?tab=files" + ("&file_id=%d" % newer["id"] if newer["id"] else "")
+        return {"state": "skipped" if self.library.peek(item.id).get("skip_update") == mark else "update", "mark": mark,
+                "version": newer["version"], "installed": installed, "file": newer["name"], "date": newer["date"], "url": url}
+
+    @staticmethod
+    def _link_fits(nexus, package):
+        """False while the link still describes an earlier download than the one installed last."""
+        md5 = (package or {}).get("md5")
+        return not md5 or nexus.get("md5", md5) == md5
+
+    def skip_update(self, item_id, mark):
+        """Stop announcing one newer version of a mod ('' announces it again). The version after it is announced."""
+        with self.lock:
+            self._item(item_id)
+            self.library.update_item(item_id, skip_update=mark or None)
+            self.library.save()
+            self.revision += 1
+
     # --------------------------------------------------------------------- names
 
     def _display_name(self, item):
@@ -231,7 +304,9 @@ class App:
         if item.kind == "modio":
             return {"item": item.id, "modio": item.modio}
         job = {"item": item.id, "names": [], "edition": self.game.edition, "hints": [],
-               "folders": [{"name": f.name, "sample": f.data.get("sample") or []} for f in (item.mods + item.dlcs)[:3]]}
+               "folders": [{"name": f.name, "sample": f.data.get("sample") or [], "files": f.data["files"], "size": f.data["size"],
+                            "path": f.path}
+                           for f in (item.mods + item.dlcs)[:3]]}
         if any(f.merged for f in item.mods):
             job["local_only"] = True
         package = self.library.packages.get(item.package) if item.package else None
@@ -308,6 +383,8 @@ class App:
                     "disabled": sum(1 for i in items if i["enabled"] is not True),
                     "new": sum(1 for i in items if i["new"]),
                     "modio": sum(1 for i in items if i["kind"] == "modio"),
+                    "updates": sum(1 for i in items if i["update"]["state"] == "update"),
+                    "unchecked": sum(1 for i in items if i["kind"] == "local" and i["type"] != "merged" and i["update"]["state"] == "unknown"),
                     "errors": sum(1 for f in visible if f["severity"] == "error"),
                     "warnings": sum(1 for f in visible if f["severity"] == "warning"),
                     "notes": sum(1 for f in visible if f["severity"] == "info"),
@@ -391,15 +468,16 @@ class App:
             summary, version, author = mod["summary"], mod["version"] or version, mod["author"] or author
         elif nexus:
             page = {"source": "Nexus Mods", "url": covers.PAGE % nexus["id"], "name": nexus["name"], "match": nexus.get("match"),
-                    "id": nexus["id"], "latest": nexus.get("version", ""), "updated": nexus.get("updated", ""),
-                    "adult": nexus.get("adult", False), "score": nexus.get("score")}
+                    "id": nexus["id"], "adult": nexus.get("adult", False), "score": nexus.get("score")}
             summary = nexus.get("summary", "")
             author = nexus.get("author") or author
             category = nexus.get("category", "")
-            if nexus.get("file_version"):
+            if nexus.get("file_version") and self._link_fits(nexus, package):
                 version = nexus["file_version"]
         summary = summary or info_first.get("description") or ""
 
+        update = self._update_json(item, nexus, package, version)
+        version = update.get("installed") or version        # the page's own record of the file that is installed
         primary = item.primary
         return {
             "id": item.id, "kind": item.kind, "name": self._display_name(item), "folder": item.folder_name,
@@ -414,6 +492,7 @@ class App:
                        "options": sum(len(g["vars"]) for g in m["groups"])} for m in item.menus],
             "bin": list((package or {}).get("bin", [])),
             "version": version, "author": author, "summary": summary, "category": category, "page": page,
+            "update": update,
             "cover": cover, "cover_kind": cover_kind,
             "stats": stats, "modified": modified, "created": created,
             "added": record.get("first_seen", 0), "new": not record.get("seen", False),

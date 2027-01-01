@@ -121,6 +121,8 @@
           if (ev.added && ev.added.length) toast('New mod found: ' + ev.added.slice(0, 3).join(', ') + (ev.added.length > 3 ? ' and ' + (ev.added.length - 3) + ' more' : ''), 'good');
           if (ev.removed && ev.removed.length) toast('No longer installed: ' + ev.removed.slice(0, 3).join(', ') + (ev.removed.length > 3 ? ' and ' + (ev.removed.length - 3) + ' more' : ''));
         }
+      } else if (ev.type === 'updates') {
+        updatesChecked(ev);
       } else if (ev.type === 'meta') {
         clearTimeout(metaTimer);
         metaTimer = setTimeout(refresh, 250);
@@ -227,9 +229,18 @@
     b.addEventListener('dblclick', function (e) { e.stopPropagation(); });
     return b;
   }
+  function bare(version) { return String(version || '').replace(/^v(?=\d)/i, ''); }
+  function versionNode(item, cls) {      // '5.01', or '5.01 \u2192 5.02' when there is a newer one
+    var up = item.update, has = bare(item.version);
+    if (up.state !== 'update') return h('span', { class: cls || '', text: has, title: has });
+    var next = bare(up.version);
+    if (!next || next === has) next = 'new upload';
+    return h('span', { class: (cls ? cls + ' ' : '') + 'ver', title: 'Installed: ' + (has || 'not known') + '\nOn the mod page: ' + next }, (has || '?') + ' \u2192 ', h('b', { text: next }));
+  }
   function flagsFor(item) {
     var out = [];
     if (item.new) out.push(h('span', { class: 'flag new', text: 'New' }));
+    if (item.update.state === 'update') out.push(h('span', { class: 'flag update', title: item.update.version ? 'Version ' + item.update.version.replace(/^v/i, '') + ' is on the mod page' : 'A newer file is on the mod page', text: 'Update' }));
     if (item.kind === 'modio') out.push(h('span', { class: 'flag', title: "Installed from the game's Mods menu" }, icon('i-lock'), 'In-game'));
     if (item.issues.error) out.push(h('span', { class: 'flag err', title: plural(item.issues.error, 'problem') }, icon('i-error'), String(item.issues.error)));
     else if (item.issues.warning) out.push(h('span', { class: 'flag warn', title: plural(item.issues.warning, 'warning') }, icon('i-warn'), String(item.issues.warning)));
@@ -268,6 +279,20 @@
         toast(r.added.length ? 'Found ' + plural(r.added.length, 'new mod') + ': ' + r.added.slice(0, 4).join(', ') : 'Scan finished: ' + plural(n, 'mod') + ', nothing new.', r.added.length ? 'good' : '');
       });
     }).catch(function (err) { S.scanning = false; toast(err.message, 'error'); renderStatus(); });
+  }
+  function checkUpdates() {
+    if (S.data.online.checking) return;
+    S.data.online.checking = true; render();
+    api('/api/updates/check').catch(function (err) { toast(err.message, 'error'); refresh(); });
+  }
+  function updatesChecked(ev) {          // the manager has Nexus Mods' answer
+    refresh().then(function () {
+      if (!ev.manual) return;
+      if (ev.error) { toast('Updates could not be checked: ' + ev.error, 'error'); return; }
+      var s = S.data.summary;
+      toast((s.updates ? plural(s.updates, 'mod has', 'mods have') + ' a newer version.' : 'No newer versions found.') +
+        (s.unchecked ? ' ' + plural(s.unchecked, 'mod') + ' could not be compared: no mod page is linked, or the installed version is not known.' : ''), s.updates ? 'good' : '');
+    });
   }
   function open(what, extra) {
     api('/api/open', Object.assign({ what: what }, extra || {})).catch(function (err) { toast(err.message, 'error'); });
@@ -531,6 +556,7 @@
     if (!d || !d.game) return;
     var s = d.summary, on = d.online;
     if (S.scanning) box.appendChild(h('span', null, h('i', { class: 'dot working' }), 'Scanning'));
+    else if (on.checking) box.appendChild(h('span', null, h('i', { class: 'dot working' }), 'Checking for updates'));
     else if (on.online && (on.busy || on.pending)) box.appendChild(h('span', null, h('i', { class: 'dot working' }), 'Looking up mod pages'));
     else if (on.online && on.offline) box.appendChild(h('span', { title: on.error }, h('i', { class: 'dot off' }), 'Mod pages: no connection'));
     box.appendChild(h('span', { text: plural(s.total, 'mod') + ', ' + s.enabled + ' enabled' }));
@@ -546,6 +572,7 @@
       if (S.filter === 'on' && i.enabled !== true) return false;
       if (S.filter === 'off' && i.enabled === true) return false;
       if (S.filter === 'new' && !i.new) return false;
+      if (S.filter === 'updates' && i.update.state !== 'update') return false;
       if (S.filter === 'issues' && !(i.issues.error || i.issues.warning)) return false;
       if (S.filter === 'modio' && i.kind !== 'modio') return false;
       if (q) {
@@ -584,7 +611,7 @@
     var filters = h('div', { class: 'filters', role: 'group', 'aria-label': 'Show' });
     var problems = d.items.filter(function (i) { return i.issues.error || i.issues.warning; }).length;
     [['all', 'All', s.total, true], ['on', 'Enabled', s.enabled, true], ['off', 'Disabled', s.disabled, s.disabled > 0],
-      ['new', 'New', s.new, s.new > 0], ['issues', 'Problems', problems, problems > 0], ['modio', 'In-game menu', s.modio, s.modio > 0]].forEach(function (f) {
+      ['new', 'New', s.new, s.new > 0], ['updates', 'Updates', s.updates, s.updates > 0], ['issues', 'Problems', problems, problems > 0], ['modio', 'In-game menu', s.modio, s.modio > 0]].forEach(function (f) {
       if (!f[3] && S.filter !== f[0]) return;
       filters.appendChild(h('button', { class: 'filter' + (f[0] === 'issues' ? ' hot' : ''), 'aria-pressed': S.filter === f[0] ? 'true' : 'false', onclick: function () { S.filter = f[0]; renderView(); } }, f[1], h('i', { text: String(f[2]) })));
     });
@@ -600,6 +627,7 @@
       h('button', { class: 'icon-btn', title: 'List', 'aria-label': 'List view', 'aria-pressed': d.settings.view === 'list' ? 'true' : 'false', onclick: function () { setView('list'); } }, icon('i-list'))));
     bar.appendChild(h('span', { class: 'sep' }));
     bar.appendChild(h('button', { class: 'icon-btn', title: 'Scan the game folders again (F5)', 'aria-label': 'Scan', onclick: scan }, icon('i-scan')));
+    bar.appendChild(h('button', { class: 'btn', id: 'updates-btn', disabled: !!d.online.checking, title: !d.online.online ? 'Needs "Look mods up on Nexus Mods" in Settings' : 'Ask Nexus Mods for newer versions of your mods' + (d.online.checked ? '. Last checked ' + stamp(d.online.checked, true) : ''), 'aria-label': 'Check for updates', onclick: checkUpdates }, icon('i-update'), h('span', { text: d.online.checking ? 'Checking...' : 'Check for updates' })));
     bar.appendChild(h('button', { class: 'btn', id: 'merger-btn', title: 'Open Script Merger to merge mods that change the same script', onclick: openMerger }, icon('i-merge'), 'Open Script Merger'));
     bar.appendChild(h('button', { class: 'btn gold', onclick: function () { openInstall(); } }, icon('i-plus'), 'Install'));
     view.appendChild(bar);
@@ -638,7 +666,7 @@
     var cover = h('div', { class: 'cover' }, coverNode(item), toggleBox(item), h('div', { class: 'flags' }, flagsFor(item)));
     var meta = h('div', { class: 'meta' }, h('span', { text: Cards.kindLabel(item.type) }));
     if (item.enabled !== true) meta.appendChild(h('span', { class: 'off', text: item.enabled === 'partial' ? 'Partly enabled' : item.folders.length && !item.folders[0].valid ? 'Not loaded' : 'Disabled' }));
-    else if (item.version) meta.appendChild(h('span', { text: 'v' + item.version.replace(/^v/i, '') }));
+    if (item.version || item.update.state === 'update') meta.appendChild(versionNode(item));
     el.appendChild(cover);
     el.appendChild(h('div', { class: 'body' }, h('div', { class: 'name', text: item.name, title: item.name }), meta));
     el.addEventListener('click', function () { select(item.id); });
@@ -651,17 +679,18 @@
       return h('button', { class: sort === key ? 'sorted' : '', text: label, onclick: function () { S.data.settings.sort = key; api('/api/settings', { sort: key }); renderView(); } });
     }
     var list = h('div', { class: 'list', id: 'grid' });
-    list.appendChild(h('div', { class: 'list-head' }, h('span'), h('span'), head('name', 'Mod'), head('type', 'Kind'), head('order', 'Loads'), head('size', 'Size'), head('added', 'Added'), h('span')));
+    list.appendChild(h('div', { class: 'list-head' }, h('span'), h('span'), head('name', 'Mod'), h('span', { text: 'Version' }), head('type', 'Kind'), head('order', 'Loads'), head('size', 'Size'), head('added', 'Added'), h('span')));
     items.forEach(function (item) {
       var row = h('div', { class: 'row' + (S.sel === item.id ? ' sel' : '') + (item.enabled === true ? '' : ' off'), tabindex: '0', role: 'button', 'aria-label': item.name, dataset: { id: item.id } },
         toggleBox(item),
         h('div', { class: 'cover' }, coverNode(item)),
         h('div', { style: 'min-width:0' }, h('div', { class: 'name', text: item.name }), h('div', { class: 'sub', text: item.folder + (item.author ? '   by ' + item.author : '') })),
+        versionNode(item, 'cell'),
         h('div', { class: 'cell', text: Cards.kindLabel(item.type) }),
         h('div', { class: 'cell num', text: item.order != null ? ordinal(item.order) : item.enabled === true ? '' : 'Off' }),
         h('div', { class: 'cell', text: fmtSize(item.stats.size) }),
         h('div', { class: 'cell', text: fmtDate(item.added) }),
-        h('div', { class: 'inline-flags' }, flagsFor(item).filter(function (f) { return !/In-game/.test(f.textContent) || true; }).slice(0, 2)));
+        h('div', { class: 'inline-flags' }, flagsFor(item)));
       row.addEventListener('click', function () { select(item.id); });
       row.addEventListener('dblclick', function () { if (item.kind !== 'modio') setEnabled(item, item.enabled !== true); });
       list.appendChild(row);
@@ -688,7 +717,7 @@
     pad.appendChild(h('h2', { class: 'd-title', text: item.name }));
     var by = h('p', { class: 'd-by' });
     if (item.author) by.appendChild(h('span', { text: 'by ' + item.author }));
-    if (item.version) by.appendChild(h('span', { text: 'Version ' + item.version.replace(/^v/i, '') }));
+    if (item.version || item.update.state === 'update') by.appendChild(h('span', null, 'Version ', versionNode(item)));
     by.appendChild(h('span', { text: Cards.kindLabel(item.type) }));
     pad.appendChild(by);
 
@@ -701,6 +730,19 @@
     var state = h('button', { class: 'd-state' + (item.enabled === true ? ' on' : '') + (local ? '' : ' locked') }, toggleBox(item), h('div', null, h('b', { text: stateText }), h('small', { text: stateSub })));
     if (local) state.addEventListener('click', function () { setEnabled(item, item.enabled !== true); });
     pad.appendChild(state);
+
+    var up = item.update;
+    if (up.state === 'update') {
+      pad.appendChild(h('div', { class: 'note update' },
+        h('b', { text: up.version && up.version !== up.installed ? 'Version ' + up.version.replace(/^v/i, '') + ' is available' : 'A newer upload of this version is available' }),
+        h('p', { text: (up.installed ? 'You have ' + up.installed.replace(/^v/i, '') + '. ' : '') + (up.file ? 'The new file is "' + up.file + '"' + (up.date ? ', uploaded ' + when(up.date) : '') + '. ' : '') + 'Download it from the mod page, then install it here: it replaces the old one.' }),
+        h('div', { class: 'd-actions' },
+          h('button', { class: 'btn small gold', text: 'Get it on Nexus Mods', onclick: function () { open('url', { url: up.url }); } }),
+          h('button', { class: 'btn small', text: 'Skip this version', title: 'Say nothing about this version again. The one after it is shown.', onclick: function () { skipUpdate(item, up.mark); } }))));
+    } else if (up.state === 'skipped') {
+      pad.appendChild(h('p', { class: 'd-text', style: 'color:var(--ash);font-size:13.5px' }, 'You skipped version ' + (up.version || '(no number)').replace(/^v/i, '') + '. ',
+        h('span', { class: 'link', text: 'Show it again', onclick: function () { skipUpdate(item, ''); } })));
+    }
 
     if (item.summary) pad.appendChild(h('p', { class: 'd-text', text: plainText(item.summary) }));
 
@@ -720,10 +762,6 @@
       pad.appendChild(h('p', { class: 'd-text', style: 'color:var(--ash);font-size:13.5px' }, 'No mod page is linked, so the picture is a drawn title card. ',
         h('span', { class: 'link', text: 'Find its page', onclick: function () { openMatch(item); } })));
     }
-    if (item.page && item.page.latest && item.version && cmpVersion(item.page.latest, item.version) > 0) {
-      pad.appendChild(h('div', { class: 'note warning', style: 'margin-top:14px' }, h('b', { text: 'Version ' + item.page.latest + ' is on the mod page' }), h('p', { text: 'You have ' + item.version + (item.page.updated ? '. The page was last updated ' + when(Date.parse(item.page.updated) / 1000) + '.' : '.') })));
-    }
-
     var findings = S.data.findings.filter(function (f) { return f.mods.indexOf(item.id) >= 0 && !f.dismissed; });
     if (findings.length) {
       var sec = h('section', { class: 'sec' }, h('h3', { text: 'Needs attention' }));
@@ -788,14 +826,7 @@
     panel.appendChild(pad);
     panel.scrollTop = keep;
   }
-  function cmpVersion(a, b) {
-    var pa = String(a).match(/\d+/g) || [], pb = String(b).match(/\d+/g) || [];
-    for (var i = 0; i < Math.max(pa.length, pb.length); i++) {
-      var x = parseInt(pa[i] || '0', 10), y = parseInt(pb[i] || '0', 10);
-      if (x !== y) return x > y ? 1 : -1;
-    }
-    return 0;
-  }
+  function skipUpdate(item, mark) { run(api('/api/item/skip_update', { item: item.id, mark: mark })).catch(function () {}); }
   function renameItem(item) {
     promptBox('Rename', 'Only the name shown here changes. The folder keeps its name, so the game and other tools are not affected. Leave empty to go back to the original name.', item.custom_name || item.name, 'Rename')
       .then(function (value) { if (value != null) run(api('/api/item/rename', { item: item.id, name: value })).catch(function () {}); });
@@ -1380,6 +1411,7 @@
 
     var c = group('Mod pages and pictures', 'Names, descriptions and pictures come from each mod\'s page.');
     c.appendChild(switchRow('online', 'Look mods up on Nexus Mods', 'A page is used only when an upload on it holds the mod\'s own files, or it is the page of the download you installed. Sent: folder names with the names and sizes of a few files in each, the mod\'s name and the download\'s number and checksum. No account is needed. When nothing is found, a title card is drawn instead.'));
+    c.appendChild(switchRow('update_check', 'Check for newer versions of the mods once a day', 'Mods with a newer file on their Nexus Mods page are marked Update. Needs the switch above. "Check for updates" on the Mods page checks at once. Nothing is downloaded.'));
     c.appendChild(switchRow('show_adult_images', 'Show pictures of mods marked as adult', 'Off: those mods get a drawn title card.'));
     c.appendChild(h('div', { class: 'd-actions', style: 'margin-top:4px' }, h('button', { class: 'btn small', disabled: !st.online, onclick: function () { api('/api/pages/refresh').then(function () { toast('Looking every mod up again.'); refresh(); }); } }, icon('i-scan'), 'Look everything up again')));
 
