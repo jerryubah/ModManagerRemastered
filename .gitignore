@@ -1,0 +1,2 @@
+# compiled copies Python makes when the manager runs
+__pycache__/
